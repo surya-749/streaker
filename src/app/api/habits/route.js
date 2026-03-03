@@ -11,17 +11,27 @@ export const dynamic = 'force-dynamic';
 const PENALTY_AMOUNT = 50;
 const VALID_COLORS = ['accent-blue', 'accent-purple', 'accent-green', 'accent-red'];
 
-function getTodayStr() {
-    return new Date().toISOString().slice(0, 10); // "2026-03-01"
+// ── Timezone-aware date helpers (uses UTC offset for IST = +05:30) ────────────
+// We derive local date string from the server's perspective using a fixed offset.
+// This prevents bugs at midnight where UTC date != local date.
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000; // +05:30
+
+function getLocalDateStr(date = new Date()) {
+    // Shift UTC time by IST offset to get IST wall-clock time, then slice date
+    const localMs = date.getTime() + IST_OFFSET_MS;
+    return new Date(localMs).toISOString().slice(0, 10); // "YYYY-MM-DD"
 }
+
+function getTodayStr() {
+    return getLocalDateStr(new Date());
+}
+
 function getYesterdayStr() {
     const d = new Date();
-    d.setDate(d.getDate() - 1);
-    return d.toISOString().slice(0, 10);
+    d.setTime(d.getTime() - 24 * 60 * 60 * 1000);
+    return getLocalDateStr(d);
 }
-function isToday(date) {
-    return new Date(date).toISOString().slice(0, 10) === getTodayStr();
-}
+
 // Returns all date strings from startStr (exclusive) to endStr (inclusive)
 function getDaysBetween(startStr, endStr) {
     const days = [];
@@ -35,7 +45,7 @@ function getDaysBetween(startStr, endStr) {
     return days;
 }
 
-// ── GET: list habits, auto-penalize unmarked habits from yesterday ──────────
+// ── GET: list habits, auto-penalize unmarked habits from previous days ─────────
 export async function GET() {
     try {
         const session = await getServerSession(authOptions);
@@ -52,16 +62,16 @@ export async function GET() {
 
         for (const habit of habits) {
             // Backfill all missed days from lastPenaltyDate (or creation date) up to yesterday
-            const habitCreatedDateStr = habit.createdAt.toISOString().slice(0, 10);
+            const habitCreatedDateStr = getLocalDateStr(habit.createdAt);
             const lastProcessedStr = habit.lastPenaltyDate || habitCreatedDateStr;
 
             if (lastProcessedStr < yesterdayStr) {
                 const daysToProcess = getDaysBetween(lastProcessedStr, yesterdayStr);
-                let needsSave = false;
+                let penaltiesIssued = false;
 
                 for (const dateStr of daysToProcess) {
-                    // Skip days the user already manually marked (already pushed to history)
-                    if (dateStr === habit.lastMarkedDate) continue;
+                    // Skip days the user already manually marked (completed or missed)
+                    if (habit.lastMarkedDate === dateStr) continue;
 
                     // Missed day: record false in history and reset streak
                     habit.history.push(false);
@@ -88,20 +98,23 @@ export async function GET() {
                             status: 'pending',
                         });
                     }
-                    needsSave = true;
+                    penaltiesIssued = true;
                 }
 
-                if (needsSave) {
-                    habit.lastPenaltyDate = yesterdayStr;
-                    await habit.save();
-                }
+                // Always advance lastPenaltyDate so we don't reprocess the same days next time
+                // (even if no penalties were issued because the user had manually marked all days)
+                habit.lastPenaltyDate = yesterdayStr;
+                await habit.save();
             }
 
-            // Mask today's status if it was set on a previous day (daily reset)
+            // Determine today's status using lastMarkedDate (reliable, timezone-safe)
+            // If the habit was last marked today, expose the status; otherwise null (fresh day)
+            const statusForToday = habit.lastMarkedDate === todayStr ? habit.status : null;
+
             result.push({
                 ...habit.toObject(),
                 _id: habit._id.toString(),
-                status: habit.status && isToday(habit.updatedAt) ? habit.status : null,
+                status: statusForToday,
             });
         }
 
@@ -127,7 +140,7 @@ export async function POST(req) {
             if (!habit) return NextResponse.json({ error: 'Habit not found' }, { status: 404 });
 
             const todayStr = getTodayStr();
-            // Only block if already marked TODAY
+            // Only block if already marked TODAY (using reliable lastMarkedDate field)
             if (habit.lastMarkedDate === todayStr) {
                 return NextResponse.json({ error: 'Already marked for today' }, { status: 400 });
             }
@@ -167,7 +180,13 @@ export async function POST(req) {
                     });
                 }
             }
-            return NextResponse.json({ ...habit.toObject(), _id: habit._id.toString() });
+
+            // Return the habit with the status correctly set (it was marked today)
+            return NextResponse.json({
+                ...habit.toObject(),
+                _id: habit._id.toString(),
+                status: habit.status, // explicitly set since lastMarkedDate === todayStr now
+            });
         }
 
         // ── Route B: Create new habit (requires partner) ──
